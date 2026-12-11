@@ -1,0 +1,183 @@
+// Event Booking API: database schema.
+//
+// Conventions used below:
+// - IDs are UUID v7: unique across tables and sortable by creation time.
+// - Money is an integer number of minor units (grosze/cents), never a float.
+// - Timestamps are timestamptz, so the database stores the time zone too.
+// - Tables and columns are snake_case in Postgres, camelCase in TypeScript (@map / @@map).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js" // the project uses "module": "nodenext", which needs .js in imports
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Users ────────────────────────────────────────────────────────────────────
+
+enum Role {
+  CUSTOMER // buys tickets
+  ORGANIZER // creates and manages events
+  ADMIN
+}
+
+model User {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  name         String
+  role         Role     @default(CUSTOMER)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organizedEvents Event[]
+  orders          Order[]
+
+  @@map("users")
+}
+
+// ─── Events and seats ─────────────────────────────────────────────────────────
+
+enum EventStatus {
+  DRAFT // visible only to its organizer
+  PUBLISHED // on sale
+  CANCELLED
+}
+
+model Event {
+  id          String      @id @default(uuid(7)) @db.Uuid
+  organizerId String      @map("organizer_id") @db.Uuid
+  title       String
+  description String?
+  venue       String
+  startsAt    DateTime    @map("starts_at") @db.Timestamptz(3)
+  status      EventStatus @default(DRAFT)
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // Restrict: an organizer with events cannot be deleted by accident.
+  organizer User    @relation(fields: [organizerId], references: [id], onDelete: Restrict)
+  seats     Seat[]
+  orders    Order[]
+
+  @@index([organizerId])
+  @@index([status, startsAt]) // "published events, soonest first" is the main listing query
+  @@map("events")
+}
+
+// One row per seat per event. Free or held seats have no ticket;
+// a seat is sold once a Ticket points at it (see Ticket.seatId).
+model Seat {
+  id         String @id @default(uuid(7)) @db.Uuid
+  eventId    String @map("event_id") @db.Uuid
+  section    String // e.g. "A", "Balcony"
+  row        String
+  number     Int
+  priceCents Int    @map("price_cents")
+
+  event      Event       @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  orderItems OrderItem[]
+  ticket     Ticket?
+
+  @@unique([eventId, section, row, number]) // the same seat cannot exist twice in one event
+  @@map("seats")
+}
+
+// ─── Orders, payments, tickets ────────────────────────────────────────────────
+
+enum OrderStatus {
+  PENDING // created, waiting for payment; its seats are held in Redis
+  PAID
+  CANCELLED
+  EXPIRED // the hold ran out before payment
+}
+
+model Order {
+  id             String      @id @default(uuid(7)) @db.Uuid
+  userId         String      @map("user_id") @db.Uuid
+  eventId        String      @map("event_id") @db.Uuid
+  status         OrderStatus @default(PENDING)
+  totalCents     Int         @map("total_cents")
+  currency       String      @default("PLN") @db.Char(3) // ISO 4217
+  // Sent by the client with "create order". Retrying with the same key
+  // returns the first order instead of creating a second one.
+  // Unique per user, not globally: two users may pick the same key.
+  idempotencyKey String      @map("idempotency_key")
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+  paidAt         DateTime?   @map("paid_at") @db.Timestamptz(3)
+
+  user     User        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  event    Event       @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  items    OrderItem[]
+  payments Payment[]
+  tickets  Ticket[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt]) // "my orders, newest first"
+  @@index([status, createdAt]) // finding PENDING orders to expire
+  @@map("orders")
+}
+
+// The seats an order wants. A price snapshot is kept, so changing
+// a seat's price later does not change orders already placed.
+model OrderItem {
+  id         String @id @default(uuid(7)) @db.Uuid
+  orderId    String @map("order_id") @db.Uuid
+  seatId     String @map("seat_id") @db.Uuid
+  priceCents Int    @map("price_cents")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  seat  Seat  @relation(fields: [seatId], references: [id], onDelete: Restrict)
+
+  @@unique([orderId, seatId])
+  @@index([seatId])
+  @@map("order_items")
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+}
+
+model Payment {
+  id                String        @id @default(uuid(7)) @db.Uuid
+  orderId           String        @map("order_id") @db.Uuid
+  provider          String // e.g. "stripe", "fake"
+  // The payment's ID at the provider. Unique, so a webhook delivered
+  // twice finds the existing row instead of recording the payment twice.
+  providerPaymentId String        @map("provider_payment_id")
+  status            PaymentStatus @default(PENDING)
+  amountCents       Int           @map("amount_cents")
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  @@unique([provider, providerPaymentId])
+  @@index([orderId])
+  @@map("payments")
+}
+
+// Created when an order is paid. seatId is UNIQUE: this is the last line of
+// defence against selling a seat twice. If two payments race for the same
+// seat, the database rejects the second insert, whatever the code did before.
+model Ticket {
+  id       String   @id @default(uuid(7)) @db.Uuid
+  orderId  String   @map("order_id") @db.Uuid
+  seatId   String   @unique @map("seat_id") @db.Uuid
+  code     String   @unique // shown as a QR code at the entrance
+  issuedAt DateTime @default(now()) @map("issued_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  seat  Seat  @relation(fields: [seatId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@map("tickets")
+}
