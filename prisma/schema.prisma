@@ -80,7 +80,7 @@ model Seat {
   priceCents Int    @map("price_cents")
 
   event      Event       @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  orderItems OrderItem[]
+  seatOrders SeatOrder[]
   ticket     Ticket?
 
   @@unique([eventId, section, row, number]) // the same seat cannot exist twice in one event
@@ -113,7 +113,7 @@ model Order {
 
   user     User        @relation(fields: [userId], references: [id], onDelete: Restrict)
   event    Event       @relation(fields: [eventId], references: [id], onDelete: Restrict)
-  items    OrderItem[]
+  seats    SeatOrder[]
   payments Payment[]
   tickets  Ticket[]
 
@@ -123,9 +123,10 @@ model Order {
   @@map("orders")
 }
 
-// The seats an order wants. A price snapshot is kept, so changing
-// a seat's price later does not change orders already placed.
-model OrderItem {
+// The seats an order wants (many-to-many between orders and seats).
+// A price snapshot is kept, so changing a seat's price later does not
+// change orders already placed.
+model SeatOrder {
   id         String @id @default(uuid(7)) @db.Uuid
   orderId    String @map("order_id") @db.Uuid
   seatId     String @map("seat_id") @db.Uuid
@@ -136,7 +137,7 @@ model OrderItem {
 
   @@unique([orderId, seatId])
   @@index([seatId])
-  @@map("order_items")
+  @@map("seat_orders")
 }
 
 enum PaymentStatus {
